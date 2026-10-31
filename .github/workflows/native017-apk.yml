@@ -1,4 +1,4 @@
-name: DSHM v2.1.47 Safe Maintenance Upgrade
+name: DSHM v2.1.48 Safe Maintenance Upgrade
 'on':
   push:
     branches:
@@ -103,11 +103,11 @@ jobs:
       run: |
         set -euo pipefail
         mkdir -p delivery
-        cp android/app/build/outputs/apk/release/app-release.apk delivery/dshm-v2.1.47-maintenance.apk
-        python3 upgrade/verify_apk.py verify --base "$RUNNER_TEMP/dshm-base.apk" --apk delivery/dshm-v2.1.47-maintenance.apk --report delivery/upgrade-verification.json
+        cp android/app/build/outputs/apk/release/app-release.apk delivery/dshm-v2.1.48-maintenance.apk
+        python3 upgrade/verify_apk.py verify --base "$RUNNER_TEMP/dshm-base.apk" --apk delivery/dshm-v2.1.48-maintenance.apk --report delivery/upgrade-verification.json
     - uses: actions/upload-artifact@v4
       with:
-        name: dshm-maintenance-v2.1.47
+        name: dshm-maintenance-v2.1.48
         path: |-
           delivery/*.apk
           delivery/*.sha256

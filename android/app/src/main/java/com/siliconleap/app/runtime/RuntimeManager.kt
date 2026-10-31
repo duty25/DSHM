@@ -94,7 +94,8 @@ data class RuntimeDiagnostics(
 object RuntimeManager {
     private const val BUNDLED_RUNTIME_ASSET = "runtime/dsh-native017.zip"
     private const val LINUX_SESSION_EXPORT = "/storage/emulated/0/DSHM/10号/dshm-native017/linux-session-export"
-    private const val READY_TIMEOUT_MS = 120_000L
+    // DSHM v2.1.48: 超过该时长只更新提示，不再判定启动失败（插件多时冷启动可能超过 2 分钟）
+    private const val SLOW_START_NOTICE_MS = 300_000L
     private const val DOWNLOAD_TIMEOUT_MS = 20 * 60_000L
     private const val MAINTENANCE_TIMEOUT_MS = 45 * 60_000L
     @Volatile private var maintenanceCancellation: AtomicBoolean? = null
@@ -1301,7 +1302,7 @@ object RuntimeManager {
 
         // 每次启动服务清空日志，终端日志框只展示本次过程（不做历史累积）。
         clearLog()
-        appendLog("[DSHM] 稳定性补丁 stability-v3（v2.1.47：维护等待与失败阻断 / 保留用户升级运行时 / 系统查杀自动恢复）")
+        appendLog("[DSHM] 稳定性补丁 stability-v3（v2.1.47：维护等待与失败阻断 / 保留用户升级运行时 / 系统查杀自动恢复；v2.1.48：就绪等待不误判超时）")
         CrashRecorder.lastExitSummary?.let { appendLog(it) }
 
         // credentials-local 要求凭证文件仅属主可读（mode 600），否则拒绝读取
@@ -1672,10 +1673,19 @@ object RuntimeManager {
         return null
     }
 
+    /**
+     * DSHM v2.1.48: 就绪等待不再因固定超时判定失败。
+     *
+     * 0.2.x 运行时在插件较多时冷启动可达 1-3 分钟，固定 120 秒会在服务其实仍在加载时
+     * 就把界面切到 ERROR（进程并未退出，用户会误以为升级失败）。现在只要进程还活着就
+     * 持续等待，超过 SLOW_START_NOTICE_MS 后每 30 秒刷新一次提示；进程退出或用户主动
+     * 停止才结束。真正的失败仍由进程退出、维护失败或自检失败来报告。
+     */
     private suspend fun waitForReady() {
         val port = _state.value.port
         val started = System.currentTimeMillis()
-        while (System.currentTimeMillis() - started < READY_TIMEOUT_MS) {
+        var lastNotice = 0L
+        while (true) {
             val proc = serverProcess
             if (proc == null || !proc.isAlive) {
                 val exit = proc?.let { runCatching { it.exitValue() }.getOrNull() }
@@ -1692,10 +1702,17 @@ object RuntimeManager {
                 CrashRecorder.setStateSummary("server=running pid=${serverPid ?: "?"} port=$port")
                 return
             }
+            val waited = System.currentTimeMillis() - started
+            if (waited >= SLOW_START_NOTICE_MS && waited - lastNotice >= 30_000L) {
+                lastNotice = waited
+                _state.update {
+                    it.copy(
+                        phase = ServerPhase.STARTING,
+                        message = "仍在等待服务就绪（已 ${waited / 1000} 秒）；插件较多时首次启动可能超过 2 分钟，可查看运行日志",
+                    )
+                }
+            }
             delay(500)
-        }
-        _state.update {
-            it.copy(phase = ServerPhase.ERROR, message = "服务启动超时，请查看日志\n\n${tailLog(40)}")
         }
     }
 
