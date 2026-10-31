@@ -6,6 +6,7 @@ assert s.index('if (!maintenanceHook()) return') < s.index('val command = listOf
 assert 'reader.join(120000L)' not in s
 assert 'if (_state.value.phase != ServerPhase.STARTING) return' in s
 assert 'maintenanceCancellation?.set(true)' in s
+assert 'pb.environment()["DSHM_APP_VERSION_CODE"] = BuildConfig.VERSION_CODE.toString()' in s
 assert 'StartupMaintenance.shouldInstallBundled(' in s
 assert 'versionCode = 2014700' in (r/'android/app/build.gradle.kts').read_text()
 # Keep the previous build marker: an App-only update must not silently reinstall the SDK.

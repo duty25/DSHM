@@ -1506,6 +1506,7 @@ object RuntimeManager {
         val result = try {
             val pb = ProcessBuilder(bash.absolutePath, script.absolutePath)
             pb.environment().putAll(TermuxEnv.serverEnv(appContext))
+            pb.environment()["DSHM_APP_VERSION_CODE"] = BuildConfig.VERSION_CODE.toString()
             pb.directory(TermuxEnv.workspace(appContext))
             pb.redirectErrorStream(true)
             StartupMaintenance.run(pb, MAINTENANCE_TIMEOUT_MS, cancelled,
