@@ -12,8 +12,8 @@ android {
         applicationId = "com.siliconleap.app"
         minSdk = 33
         targetSdk = 34
-        versionCode = 2014600
-        versionName = "v2.1.46"
+        versionCode = 2014700
+        versionName = "v2.1.47"
         // 应用期望的运行时版本（与 runtime-builder/build_runtime.sh 的 DSH_VERSION 一致；
         // 纯应用升级时版本不变则保留现有运行时，不触发检查更新）
         buildConfigField(
@@ -99,4 +99,9 @@ dependencies {
     implementation(libs.commonmark)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
+}
+
+// Source comments and maintenance progress messages use UTF-8 on every build host.
+tasks.withType<org.gradle.api.tasks.compile.JavaCompile>().configureEach {
+    options.encoding = "UTF-8"
 }

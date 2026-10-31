@@ -15,6 +15,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -95,6 +96,8 @@ object RuntimeManager {
     private const val LINUX_SESSION_EXPORT = "/storage/emulated/0/DSHM/10号/dshm-native017/linux-session-export"
     private const val READY_TIMEOUT_MS = 120_000L
     private const val DOWNLOAD_TIMEOUT_MS = 20 * 60_000L
+    private const val MAINTENANCE_TIMEOUT_MS = 45 * 60_000L
+    @Volatile private var maintenanceCancellation: AtomicBoolean? = null
 
     /** 默认元数据地址（GitHub Releases，runtime-latest 资产自动更新）。 */
     const val DEFAULT_META_URL =
@@ -508,9 +511,13 @@ object RuntimeManager {
                 }
                 return@launch
             }
-            val bundledReady = readRuntimeVersion() == BuildConfig.RUNTIME_VERSION &&
-                readRuntimeBuild() == BuildConfig.RUNTIME_BUILD
-            if (hasBundledRuntime() && !bundledReady) {
+            // A separately upgraded SDK is user data, not an outdated APK asset.
+            // Never downgrade it to the older bundled version on the next boot.
+            val replaceBundled = StartupMaintenance.shouldInstallBundled(
+                installed, readRuntimeVersion(), readRuntimeBuild(),
+                BuildConfig.RUNTIME_VERSION, BuildConfig.RUNTIME_BUILD,
+            )
+            if (hasBundledRuntime() && replaceBundled) {
                 _state.update { it.copy(phase = ServerPhase.EXTRACTING, progress = 0f, message = "正在安装内置原生 DSH 运行时…") }
                 if (!installBundledSdk()) {
                     _state.update { it.copy(phase = ServerPhase.ERROR, message = "内置运行时安装失败，请查看运行日志") }
@@ -699,6 +706,7 @@ object RuntimeManager {
      * 按端口清理遗留进程）放到后台执行，避免界面卡住甚至 ANR；后台线程调用时同步执行。
      */
     fun stopServer() {
+        maintenanceCancellation?.set(true)
         if (Looper.myLooper() == Looper.getMainLooper()) {
             // 用户主动停止/重启：结束仍在推进的启动流程，免得它看到进程被停掉后误报 ERROR
             bootJob?.cancel()
@@ -1269,7 +1277,9 @@ object RuntimeManager {
     private suspend fun startServerIfNeeded() {
         if (_state.value.phase == ServerPhase.RUNNING) return
         startServer()
-        if (_state.value.phase == ServerPhase.RUNNING) return
+        // Preserve the maintenance failure/cancellation diagnostic; do not replace
+        // it with a misleading "server process exited" error.
+        if (_state.value.phase != ServerPhase.STARTING) return
         waitForReady()
     }
 
@@ -1291,7 +1301,7 @@ object RuntimeManager {
 
         // 每次启动服务清空日志，终端日志框只展示本次过程（不做历史累积）。
         clearLog()
-        appendLog("[DSHM] 稳定性补丁 stability-v2（v2.1.46：运行时 11 项固化补丁 / 系统查杀自动恢复 / 进程普查）")
+        appendLog("[DSHM] 稳定性补丁 stability-v3（v2.1.47：维护等待与失败阻断 / 保留用户升级运行时 / 系统查杀自动恢复）")
         CrashRecorder.lastExitSummary?.let { appendLog(it) }
 
         // credentials-local 要求凭证文件仅属主可读（mode 600），否则拒绝读取
@@ -1306,7 +1316,8 @@ object RuntimeManager {
 
         // DSHM: 维护钩子（见 maintenanceHook 的注释）。放在 preflight 之前，
         // 因此即使 preflight 直接判失败返回，日志里也已经有了 profile 配置。
-        maintenanceHook()
+        _state.update { it.copy(phase = ServerPhase.STARTING, message = "正在执行启动前维护；备份完成前不会启动服务…") }
+        if (!maintenanceHook()) return
         val diag = preflight(node, entry)
         if (diag != null) {
             writeDiagnostics(logFile, diag)
@@ -1443,7 +1454,7 @@ object RuntimeManager {
      *   1) 把 profiles/web 的关键配置打进运行日志，便于定位启动失败的原因；
      *   2) 若工作区里存在 dshm-fix.sh，则以本应用身份、带运行时环境执行它并记录输出。
      */
-    private fun maintenanceHook() {
+    private fun maintenanceHook(): Boolean {
         appendLog("===== DSHM 维护钩子 =====")
         val home = TermuxEnv.dshHome(appContext)
         val profile = File(home, "profiles/web")
@@ -1476,32 +1487,49 @@ object RuntimeManager {
             for (c in candidates) appendLog("   checked: " + c.absolutePath)
         } else {
             appendLog("--- run " + script.absolutePath + " ---")
-            for (line in runMaintenanceScript(script).lineSequence()) appendLog(line)
+            return runMaintenanceScript(script)
         }
+        return true
     }
 
-    /** DSHM: 以本应用身份执行维护脚本（只有 nativeLibraryDir 里的可执行文件允许 exec）。 */
-    private fun runMaintenanceScript(script: File): String {
+    /** Stream logs, wait for the actual exit and fail closed. Timeout/cancel kills
+     * the verified process tree, not just the parent bash. */
+    private fun runMaintenanceScript(script: File): Boolean {
         val bash = File(TermuxEnv.nativeLibDir(appContext), "libbash.so")
-        if (!bash.isFile) return "(libbash.so not found)"
-        return runCatching {
+        if (!bash.isFile) {
+            appendLog("! 启动前维护失败：libbash.so 不存在；服务未启动")
+            _state.update { it.copy(phase = ServerPhase.ERROR, message = "启动前维护失败：libbash.so 不存在") }
+            return false
+        }
+        val cancelled = AtomicBoolean(false)
+        maintenanceCancellation = cancelled
+        val result = try {
             val pb = ProcessBuilder(bash.absolutePath, script.absolutePath)
             pb.environment().putAll(TermuxEnv.serverEnv(appContext))
             pb.directory(TermuxEnv.workspace(appContext))
             pb.redirectErrorStream(true)
-            val p = pb.start()
-            val out = StringBuilder()
-            val reader = Thread {
-                runCatching { p.inputStream.bufferedReader().forEachLine { out.appendLine(it) } }
+            StartupMaintenance.run(pb, MAINTENANCE_TIMEOUT_MS, cancelled,
+                { line -> appendLog(line) },
+                { pid, signal -> android.os.Process.sendSignal(pid.toInt(), signal) })
+        } finally {
+            if (maintenanceCancellation === cancelled) maintenanceCancellation = null
+        }
+        if (!result.canStart()) {
+            val detail = when {
+                result.cancelled -> "启动前维护已取消；服务未启动"
+                result.timedOut -> "启动前维护超时；服务未启动。请查看日志并使用恢复入口"
+                else -> "启动前维护失败（exit=${result.exitCode ?: "?"}）；服务未启动：${result.error ?: "请查看日志"}"
             }
-            reader.isDaemon = true
-            reader.start()
-            reader.join(120000L)
-            val code = runCatching { p.exitValue() }.getOrDefault(-1)
-            runCatching { p.destroyForcibly() }
-            out.append("(exit=").append(code).append(")")
-            out.toString()
-        }.getOrElse { "(script failed: " + (it.message ?: it.javaClass.simpleName) + ")" }
+            appendLog("! $detail")
+            if (!result.cleanupComplete) appendLog("! 子进程清理未能确认；请完全停止 App 后再恢复，勿重复启动")
+            _state.update { it.copy(phase = if (result.cancelled) ServerPhase.NOT_READY else ServerPhase.ERROR, message = detail) }
+            return false
+        }
+        // The helper may have switched SDKs while the APK was waiting.
+        val version = readRuntimeVersion()
+        AppSettings.setRuntimeVersion(appContext, version)
+        _state.update { it.copy(runtimeVersion = version) }
+        return true
     }
 
     private fun preflight(node: File, entry: File): String? {
