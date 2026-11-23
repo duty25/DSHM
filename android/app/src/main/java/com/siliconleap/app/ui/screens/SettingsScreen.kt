@@ -178,26 +178,26 @@ fun SettingsScreen(state: RuntimeState, bottomInnerPadding: Dp, isActive: Boolea
                 contentPadding = innerPadding,
                 overscrollEffect = null,
             ) {
-                item { SettingsSectionTitle("外观") }
-                item { ThemeCard() }
-                item { SettingsSectionTitle("服务与更新") }
-                item { ServiceCard(state) }
-                item { BackgroundGuardCard() }
-                item { UpdateCard() }
-                item { SettingsSectionTitle("下载源") }
-                item { SourceCard() }
-                item { SettingsSectionTitle("工作区与权限") }
-                item { WorkspaceCard() }
-                item { RunModeCard() }
-                item { RootShellCard() }
-                item { SettingsSectionTitle("数据管理") }
-                item { DataCard(state, onUninstall = { showUninstall = true }, onClearData = { showClearData = true }) }
-                item { SettingsSectionTitle("全能优化") }
-                item { MobileUiCard() }
-                item { SettingsSectionTitle("关于") }
-                item { AboutCard() }
-                item { AboutLinkCard() }
-                item {
+                item(key = "sec_appearance") { SettingsSectionTitle("外观") }
+                item(key = "card_theme") { ThemeCard() }
+                item(key = "sec_service") { SettingsSectionTitle("服务与更新") }
+                item(key = "card_service") { ServiceCard(state) }
+                item(key = "card_bg_guard") { BackgroundGuardCard(isActive = isActive) }
+                item(key = "card_update") { UpdateCard() }
+                item(key = "sec_source") { SettingsSectionTitle("下载源") }
+                item(key = "card_source") { SourceCard() }
+                item(key = "sec_workspace") { SettingsSectionTitle("工作区与权限") }
+                item(key = "card_workspace") { WorkspaceCard(isActive = isActive) }
+                item(key = "card_run_mode") { RunModeCard() }
+                item(key = "card_root_shell") { RootShellCard(isActive = isActive) }
+                item(key = "sec_data") { SettingsSectionTitle("数据管理") }
+                item(key = "card_data") { DataCard(state, onUninstall = { showUninstall = true }, onClearData = { showClearData = true }) }
+                item(key = "sec_mobile_ui") { SettingsSectionTitle("全能优化") }
+                item(key = "card_mobile_ui") { MobileUiCard(isActive = isActive) }
+                item(key = "sec_about") { SettingsSectionTitle("关于") }
+                item(key = "card_about") { AboutCard() }
+                item(key = "card_about_link") { AboutLinkCard() }
+                item(key = "bottom_spacer") {
                     Spacer(Modifier.height(bottomInnerPadding))
                 }
             }
@@ -291,12 +291,14 @@ private fun UpdateCard() {
     }
 }
 
+private class OffsetRef(var value: Offset = Offset.Zero)
+
 @Composable
 private fun ThemeCard() {
     val context = LocalContext.current
     val mode by ThemeStore.modeFlow.collectAsState()
-    var lightCenter by remember { mutableStateOf(Offset(0f, 0f)) }
-    var darkCenter by remember { mutableStateOf(Offset(0f, 0f)) }
+    val lightCenter = remember { OffsetRef() }
+    val darkCenter = remember { OffsetRef() }
 
     Card(
         modifier = Modifier
@@ -327,22 +329,22 @@ private fun ThemeCard() {
                         icon = Icons.Rounded.LightMode,
                         active = mode != ThemeStore.MODE_DARK,
                         modifier = Modifier.onGloballyPositioned { coords ->
-                            lightCenter = coords.positionInWindow() +
+                            lightCenter.value = coords.positionInWindow() +
                                 Offset(coords.size.width / 2f, coords.size.height / 2f)
                         },
                         onClick = {
-                            ThemeStore.setMode(context, ThemeStore.MODE_LIGHT, lightCenter)
+                            ThemeStore.setMode(context, ThemeStore.MODE_LIGHT, lightCenter.value)
                         },
                     )
                     ThemeButton(
                         icon = Icons.Rounded.DarkMode,
                         active = mode == ThemeStore.MODE_DARK,
                         modifier = Modifier.onGloballyPositioned { coords ->
-                            darkCenter = coords.positionInWindow() +
+                            darkCenter.value = coords.positionInWindow() +
                                 Offset(coords.size.width / 2f, coords.size.height / 2f)
                         },
                         onClick = {
-                            ThemeStore.setMode(context, ThemeStore.MODE_DARK, darkCenter)
+                            ThemeStore.setMode(context, ThemeStore.MODE_DARK, darkCenter.value)
                         },
                     )
                 }
@@ -376,10 +378,19 @@ private fun ThemeButton(
 }
 
 @Composable
-private fun BackgroundGuardCard() {
+private fun BackgroundGuardCard(isActive: Boolean) {
     val context = LocalContext.current
     var exempt by remember { mutableStateOf(BackgroundGuard.isIgnoringBatteryOptimizations(context)) }
     val canRequest = remember { BackgroundGuard.canRequestBatteryOptimization(context) }
+    var phantomOn by remember { mutableStateOf(false) }
+    LaunchedEffect(isActive) {
+        if (!isActive) return@LaunchedEffect
+        val (ignoring, phantom) = withContext(Dispatchers.IO) {
+            BackgroundGuard.isIgnoringBatteryOptimizations(context) to BackgroundGuard.phantomMonitorEnabled()
+        }
+        exempt = ignoring
+        phantomOn = phantom
+    }
     Card(
         modifier = Modifier
             .padding(top = 12.dp)
@@ -410,7 +421,6 @@ private fun BackgroundGuardCard() {
                 }
             },
         )
-        val phantomOn = remember { BackgroundGuard.phantomMonitorEnabled() }
         val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
         ArrowPreference(
             title = "子进程上限（幻影进程）",
@@ -844,12 +854,18 @@ private fun PathInput(
 }
 
 @Composable
-private fun WorkspaceCard() {
+private fun WorkspaceCard(isActive: Boolean) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var workspacePath by remember { mutableStateOf(AppSettings.workspacePath(context)) }
     var hasAccess by remember { mutableStateOf(hasAllFilesAccess()) }
-    var writable by remember { mutableStateOf(RuntimeManager.workspaceWritable(context)) }
+    var writable by remember { mutableStateOf(true) }
     var showEdit by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isActive, workspacePath) {
+        if (!isActive) return@LaunchedEffect
+        writable = withContext(Dispatchers.IO) { RuntimeManager.workspaceWritable(context) }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -861,7 +877,9 @@ private fun WorkspaceCard() {
                     Toast.makeText(context, "文件访问权限已授予；如仍无法写入请完全关闭应用后重开", Toast.LENGTH_LONG).show()
                 }
                 hasAccess = granted
-                writable = RuntimeManager.workspaceWritable(context)
+                scope.launch {
+                    writable = withContext(Dispatchers.IO) { RuntimeManager.workspaceWritable(context) }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -945,12 +963,15 @@ private fun WorkspaceCard() {
                 )
             },
             onClick = {
-                writable = RuntimeManager.workspaceWritable(context)
-                Toast.makeText(
-                    context,
-                    if (writable) "工作区可写" else "工作区不可写：请检查权限或更换目录",
-                    Toast.LENGTH_LONG,
-                ).show()
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) { RuntimeManager.workspaceWritable(context) }
+                    writable = ok
+                    Toast.makeText(
+                        context,
+                        if (ok) "工作区可写" else "工作区不可写：请检查权限或更换目录",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
             },
         )
         ArrowPreference(
@@ -1103,12 +1124,20 @@ private fun RunModeCard() {
 }
 
 @Composable
-private fun RootShellCard() {
+private fun RootShellCard(isActive: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var enabled by remember { mutableStateOf(AppSettings.rootShellEnabled(context)) }
     var granted by remember { mutableStateOf(RootManager.isGranted()) }
-    var rootAvailable = RootManager.rootAvailable()
+    var rootAvailable by remember { mutableStateOf(false) }
+    LaunchedEffect(isActive) {
+        if (!isActive) return@LaunchedEffect
+        val (avail, isGrant) = withContext(Dispatchers.IO) {
+            RootManager.rootAvailable() to RootManager.isGranted()
+        }
+        rootAvailable = avail
+        granted = isGrant
+    }
 
     Card(
         modifier = Modifier
@@ -1164,11 +1193,19 @@ private fun RootShellCard() {
 }
 
 @Composable
-private fun MobileUiCard() {
+private fun MobileUiCard(isActive: Boolean) {
     val context = LocalContext.current
-    val installed = AddonManager.isInstalled()
     val compatTotal = AddonManager.compatPluginIds.size
-    val compatDone = AddonManager.compatPluginIds.count { AddonManager.isCompatInstalled(it) }
+    var installed by remember { mutableStateOf(true) }
+    var compatDone by remember { mutableStateOf(compatTotal) }
+    LaunchedEffect(isActive) {
+        if (!isActive) return@LaunchedEffect
+        val (inst, done) = withContext(Dispatchers.IO) {
+            AddonManager.isInstalled() to AddonManager.compatPluginIds.count { AddonManager.isCompatInstalled(it) }
+        }
+        installed = inst
+        compatDone = done
+    }
     Card(
         modifier = Modifier
             .padding(top = 12.dp)

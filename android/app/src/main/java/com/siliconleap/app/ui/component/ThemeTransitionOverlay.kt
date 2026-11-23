@@ -3,12 +3,13 @@ package com.siliconleap.app.ui.component
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -34,16 +35,23 @@ fun ThemeTransitionOverlay(
         onFinished()
     }
 
-    Canvas(Modifier.fillMaxSize()) {
-        val maxRadius = size.maxDimension * 1.2f
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(targetColor, Color.Transparent),
-                center = center,
-                radius = maxRadius,
-            ),
-            radius = maxRadius * progress.value,
-            center = center,
-        )
-    }
+    Spacer(
+        Modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val maxRadius = (size.maxDimension * 1.2f).coerceAtLeast(1f)
+                val brush = Brush.radialGradient(
+                    colors = listOf(targetColor, Color.Transparent),
+                    center = center,
+                    radius = maxRadius,
+                )
+                onDrawBehind {
+                    drawCircle(
+                        brush = brush,
+                        radius = maxRadius * progress.value,
+                        center = center,
+                    )
+                }
+            },
+    )
 }

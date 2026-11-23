@@ -1,6 +1,8 @@
 package com.siliconleap.app.runtime
 
+import java.io.BufferedInputStream
 import java.io.BufferedWriter
+import java.io.FileInputStream
 import java.io.File
 import java.io.FileWriter
 import java.io.RandomAccessFile
@@ -133,8 +135,22 @@ object LogStore {
         }
 
         private fun countDiskLines(): Long = runCatching {
-            if (!file.exists()) 0L
-            else file.readLines().size.toLong()
+            if (!file.exists()) return@runCatching 0L
+            var lines = 0L
+            var lastByte = -1
+            val buf = ByteArray(8192)
+            BufferedInputStream(FileInputStream(file), 8192).use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    for (i in 0 until read) {
+                        if (buf[i] == '\n'.code.toByte()) lines++
+                    }
+                    lastByte = buf[read - 1].toInt() and 0xFF
+                }
+            }
+            if (lastByte != -1 && lastByte != '\n'.code) lines++
+            lines
         }.getOrDefault(0L)
 
         /** RandomAccessFile 从文件尾读取最后 n 行（进程重启后内存为空时兜底）。 */

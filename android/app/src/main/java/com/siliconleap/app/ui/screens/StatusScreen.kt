@@ -17,6 +17,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,8 +40,19 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 @Composable
 fun StatusScreen(state: RuntimeState) {
     val context = LocalContext.current
-    val uptime = formatUptime(RuntimeManager.uptimeMillis())
-    val log = RuntimeManager.tailLog()
+    val uptime by produceState(formatUptime(RuntimeManager.uptimeMillis()), state.phase) {
+        while (true) {
+            value = formatUptime(RuntimeManager.uptimeMillis())
+            delay(1000)
+        }
+    }
+    val log by produceState("") {
+        while (true) {
+            val next = withContext(Dispatchers.IO) { RuntimeManager.tailLog() }
+            if (next != value) value = next
+            delay(1000)
+        }
+    }
 
     Column(
         modifier = Modifier

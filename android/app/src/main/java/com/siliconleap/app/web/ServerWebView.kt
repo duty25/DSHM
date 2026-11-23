@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
+import android.view.View
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -44,6 +45,10 @@ fun ServerWebView(port: Int) {
                 settings.loadsImagesAutomatically = true
                 settings.userAgentString = DESKTOP_UA
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                settings.cacheMode = WebSettings.LOAD_DEFAULT
+                overScrollMode = View.OVER_SCROLL_NEVER
+                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
                 addJavascriptInterface(object {
                     @android.webkit.JavascriptInterface
                     fun setDark(dark: Boolean) {
@@ -118,6 +123,13 @@ fun ServerWebView(port: Int) {
         modifier = Modifier.fillMaxSize(),
         update = { view ->
             if (view.url != url) view.loadUrl(url)
+        },
+        onRelease = { view ->
+            runCatching {
+                view.stopLoading()
+                view.removeJavascriptInterface("AndroidTheme")
+                view.destroy()
+            }
         },
     )
 }

@@ -109,7 +109,7 @@ fun RuntimeScreen(state: RuntimeState, bottomInnerPadding: Dp, isActive: Boolean
     val storage by produceState(StorageStats()) {
         while (true) {
             if (currentActive) value = withContext(Dispatchers.IO) { RuntimeManager.storageStats() }
-            delay(15000)
+            delay(30000)
         }
     }
     val diag by produceState(RuntimeDiagnostics()) {

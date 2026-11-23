@@ -105,7 +105,7 @@ fun HomeScreen(
             gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 20
         }
     }
-    val bannerCollapsed by animateFloatAsState(
+    val bannerCollapsed = animateFloatAsState(
         targetValue = if (scrolled) 1f else 0f,
         animationSpec = tween(durationMillis = 200),
         label = "bannerCollapse",
@@ -127,9 +127,10 @@ fun HomeScreen(
                             .padding(start = 16.dp)
                             .height(22.dp)
                             .graphicsLayer {
-                                scaleX = 1f - 0.18f * bannerCollapsed
-                                scaleY = 1f - 0.18f * bannerCollapsed
-                                alpha = 1f - 0.45f * bannerCollapsed
+                                val collapsed = bannerCollapsed.value
+                                scaleX = 1f - 0.18f * collapsed
+                                scaleY = 1f - 0.18f * collapsed
+                                alpha = 1f - 0.45f * collapsed
                             },
                         colorFilter = ColorFilter.tint(MiuixTheme.colorScheme.onBackground),
                     )
@@ -150,21 +151,21 @@ fun HomeScreen(
                 contentPadding = innerPadding,
                 overscrollEffect = null,
             ) {
-                item { HomeSectionTitle("服务") }
+                item(key = "sec_service") { HomeSectionTitle("服务") }
                 if (state.phase == ServerPhase.ERROR) {
-                    item {
+                    item(key = "card_error") {
                         WarningCard(message = state.message.substringBefore("\n\n"))
                     }
                 }
                 if (runtimeUpdate) {
-                    item { RuntimeUpdateCard(state) }
+                    item(key = "card_runtime_update") { RuntimeUpdateCard(state) }
                 }
-                item { StatusCard(state, onOpen = { onStatusCardClick(context, state) }, onGoInstall = onOpenRuntimeTab) }
-                item { PauseCard(state) }
-                item { OpenHarnessCard(state) }
-                item { HomeSectionTitle("环境信息") }
-                item { InfoCard(state, isActive) }
-                item {
+                item(key = "card_status") { StatusCard(state, onOpen = { onStatusCardClick(context, state) }, onGoInstall = onOpenRuntimeTab) }
+                item(key = "card_pause") { PauseCard(state) }
+                item(key = "card_open_harness") { OpenHarnessCard(state) }
+                item(key = "sec_env") { HomeSectionTitle("环境信息") }
+                item(key = "card_info") { InfoCard(state, isActive) }
+                item(key = "bottom_spacer") {
                     Spacer(Modifier.height(bottomInnerPadding))
                 }
             }
@@ -352,10 +353,11 @@ private fun InfoCard(state: RuntimeState, isActive: Boolean) {
     // rememberUpdatedState：produceState 的循环在页面组合期间常驻，闭包通过最新引用读取 isActive，
     // 非激活页（Pager 预组合但不可见）只空转 delay，不更新 state，避免触发重组与 backdrop 重录
     val currentActive by rememberUpdatedState(isActive)
+    val currentPhase by rememberUpdatedState(state.phase)
     val uptimeText by produceState("0 秒") {
         while (true) {
             if (currentActive) {
-                value = if (state.phase == ServerPhase.RUNNING) {
+                value = if (currentPhase == ServerPhase.RUNNING) {
                     formatUptime(RuntimeManager.uptimeMillis())
                 } else {
                     "-"

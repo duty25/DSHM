@@ -27,13 +27,13 @@ import androidx.compose.ui.unit.sp
 import com.siliconleap.app.runtime.RuntimeState
 import com.siliconleap.app.ui.component.FloatingBottomBar
 import com.siliconleap.app.ui.component.FloatingBottomBarItem
-import com.siliconleap.app.ui.component.rememberBlurBackdrop
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.shader.isRenderEffectSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val PAGE_COUNT = 3
@@ -49,7 +49,7 @@ private enum class MainDestination(val label: String, val icon: ImageVector) {
 fun MainScreen(state: RuntimeState) {
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { PAGE_COUNT })
-    val blurBackdrop = rememberBlurBackdrop(enableBlur = true)
+    val blurSupported = isRenderEffectSupported()
     val surfaceColor = MiuixTheme.colorScheme.surface
     val backdrop = rememberLayerBackdrop {
         drawRect(surfaceColor)
@@ -70,7 +70,7 @@ fun MainScreen(state: RuntimeState) {
                 },
                 backdrop = backdrop,
                 tabsCount = MainDestination.entries.size,
-                isBlurEnabled = blurBackdrop != null,
+                isBlurEnabled = blurSupported,
             ) {
                 MainDestination.entries.forEachIndexed { index, destination ->
                     FloatingBottomBarItem(

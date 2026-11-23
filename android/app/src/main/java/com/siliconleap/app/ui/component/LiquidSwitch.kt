@@ -24,6 +24,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -37,12 +38,12 @@ fun LiquidSwitch(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
 
-    val thumbOffset by animateDpAsState(
+    val thumbOffset = animateDpAsState(
         targetValue = if (checked) 23.dp else 3.dp,
         animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = Spring.DampingRatioNoBouncy),
         label = "liquidSwitchThumb",
     )
-    val thumbScale by animateFloatAsState(
+    val thumbScale = animateFloatAsState(
         targetValue = if (pressed) 1.18f else 1f,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "liquidSwitchThumbScale",
@@ -83,11 +84,12 @@ fun LiquidSwitch(
         Box(
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .offset(x = thumbOffset)
+                .offset { IntOffset(thumbOffset.value.roundToPx(), 0) }
                 .size(26.dp)
                 .graphicsLayer {
-                    scaleX = thumbScale
-                    scaleY = thumbScale
+                    val s = thumbScale.value
+                    scaleX = s
+                    scaleY = s
                 }
                 .shadow(
                     elevation = if (checked) 3.dp else 2.dp,

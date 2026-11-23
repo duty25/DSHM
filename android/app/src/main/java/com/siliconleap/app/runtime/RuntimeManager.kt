@@ -9,6 +9,14 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.FileVisitOption
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.EnumSet
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
@@ -98,6 +106,9 @@ object RuntimeManager {
     private const val SLOW_START_NOTICE_MS = 300_000L
     private const val DOWNLOAD_TIMEOUT_MS = 20 * 60_000L
     private const val MAINTENANCE_TIMEOUT_MS = 45 * 60_000L
+    private val ANSI_ESCAPE_REGEX = Regex("\\u001B\\[[0-9;]*[A-Za-z]")
+    private val HARNESS_TOKEN_URL_REGEX = Regex("http://\\S*?\\?token=[A-Za-z0-9_\\-]+={0,2}")
+    private val HARNESS_WEB_LINE_REGEX = Regex("dsh web:\\s*(http://\\S+)")
     @Volatile private var maintenanceCancellation: AtomicBoolean? = null
 
     /** 默认元数据地址（GitHub Releases，runtime-latest 资产自动更新）。 */
@@ -266,18 +277,33 @@ object RuntimeManager {
     private fun dirSize(dir: File): Long {
         if (!dir.exists()) return 0L
         return runCatching {
-            dir.walkTopDown().filter { it.isFile }.map { it.length() }.sum()
+            var total = 0L
+            Files.walkFileTree(
+                dir.toPath(),
+                EnumSet.noneOf(FileVisitOption::class.java),
+                Int.MAX_VALUE,
+                object : SimpleFileVisitor<Path>() {
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (attrs.isRegularFile) total += attrs.size()
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult =
+                        FileVisitResult.CONTINUE
+                },
+            )
+            total
         }.getOrDefault(0L)
     }
 
     /** DSHM: 从任意日志文本里提取 dsh 打印的带 token 网址（没有就返回 null）。 */
     fun extractHarnessUrl(text: String): String? {
         // 保险：万一输出里带 ANSI 颜色码，先剥掉再匹配
-        val clean = text.replace(Regex("\\u001B\\[[0-9;]*[A-Za-z]"), "")
+        val clean = ANSI_ESCAPE_REGEX.replace(text, "")
         // 首选：直接找带 token 的网址（不依赖前缀文案）
-        Regex("http://\\S*?\\?token=[A-Za-z0-9_\\-]+={0,2}").find(clean)?.let { return it.value }
+        HARNESS_TOKEN_URL_REGEX.find(clean)?.let { return it.value }
         // 退而求其次：dsh 打印的那一行
-        Regex("dsh web:\\s*(http://\\S+)").find(clean)?.let { return it.groupValues[1] }
+        HARNESS_WEB_LINE_REGEX.find(clean)?.let { return it.groupValues[1] }
         return null
     }
 
@@ -1302,7 +1328,7 @@ object RuntimeManager {
 
         // 每次启动服务清空日志，终端日志框只展示本次过程（不做历史累积）。
         clearLog()
-        appendLog("[DSHM] 稳定性补丁 stability-v3（v2.1.47：维护等待与失败阻断 / 保留用户升级运行时 / 系统查杀自动恢复；v2.1.48：就绪等待不误判超时）")
+        appendLog("[DSHM] 稳定性与流畅度优化（v2.1.49：UI/WebView 流畅度、软链安全目录统计、零分配日志计数、SemVer 升级识别）")
         CrashRecorder.lastExitSummary?.let { appendLog(it) }
 
         // credentials-local 要求凭证文件仅属主可读（mode 600），否则拒绝读取
@@ -1319,6 +1345,12 @@ object RuntimeManager {
         // 因此即使 preflight 直接判失败返回，日志里也已经有了 profile 配置。
         _state.update { it.copy(phase = ServerPhase.STARTING, message = "正在执行启动前维护；备份完成前不会启动服务…") }
         if (!maintenanceHook()) return
+        // 维护钩子可能刚完成了离线版本切换，立即刷新内存与持久化的版本号
+        readRuntimeVersion()?.let { freshVersion ->
+            AppSettings.setRuntimeVersion(ctx, freshVersion)
+            _state.update { it.copy(runtimeVersion = freshVersion) }
+        }
+        checkRuntimeUpdate()
         val diag = preflight(node, entry)
         if (diag != null) {
             writeDiagnostics(logFile, diag)
@@ -1634,7 +1666,41 @@ object RuntimeManager {
         val installed = readRuntimeVersion() ?: return
         val expected = BuildConfig.RUNTIME_VERSION
         if (expected.isBlank()) return
-        _runtimeUpdateAvailable.value = installed != expected
+        // 仅当应用内置期望版本严格高于已安装版本时才提示更新，避免升级到新版 DSH 后误报降级提示
+        _runtimeUpdateAvailable.value = isNewerSemVer(expected, installed)
+    }
+
+    private fun isNewerSemVer(candidate: String, current: String): Boolean {
+        if (candidate == current) return false
+        fun parse(v: String): Pair<List<Int>, String> {
+            val clean = v.trim().removePrefix("v").substringBefore('+')
+            val core = clean.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+            val pre = if ('-' in clean) clean.substringAfter('-') else ""
+            return core to pre
+        }
+        val (cCore, cPre) = parse(candidate)
+        val (iCore, iPre) = parse(current)
+        val len = maxOf(cCore.size, iCore.size)
+        for (idx in 0 until len) {
+            val a = cCore.getOrElse(idx) { 0 }
+            val b = iCore.getOrElse(idx) { 0 }
+            if (a != b) return a > b
+        }
+        if (cPre == iPre) return false
+        if (cPre.isEmpty()) return true
+        if (iPre.isEmpty()) return false
+        val cParts = cPre.split('.')
+        val iParts = iPre.split('.')
+        val pLen = maxOf(cParts.size, iParts.size)
+        for (idx in 0 until pLen) {
+            val a = cParts.getOrNull(idx) ?: return false
+            val b = iParts.getOrNull(idx) ?: return true
+            val ai = a.toIntOrNull()
+            val bi = b.toIntOrNull()
+            val cmp = if (ai != null && bi != null) ai.compareTo(bi) else a.compareTo(b)
+            if (cmp != 0) return cmp > 0
+        }
+        return false
     }
 
     /** 通过 /proc/net/tcp 监听端口反查进程 PID（用于 serverProcess 引用丢失的场景）。 */
@@ -1712,7 +1778,12 @@ object RuntimeManager {
                     )
                 }
             }
-            delay(500)
+            val pollDelayMs = when {
+                waited < 5_000L -> 250L
+                waited < 30_000L -> 500L
+                else -> 1_000L
+            }
+            delay(pollDelayMs)
         }
     }
 

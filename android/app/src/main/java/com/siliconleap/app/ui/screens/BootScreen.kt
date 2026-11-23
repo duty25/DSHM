@@ -39,7 +39,9 @@ import androidx.compose.ui.unit.sp
 import com.siliconleap.app.runtime.RuntimeManager
 import com.siliconleap.app.runtime.RuntimeState
 import com.siliconleap.app.runtime.ServerPhase
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.LinearProgressIndicator
 import top.yukonga.miuix.kmp.basic.Text
@@ -56,7 +58,7 @@ fun BootScreen(state: RuntimeState) {
 
     LaunchedEffect(Unit) {
         while (!dismissed) {
-            val next = RuntimeManager.tailLog(200)
+            val next = withContext(Dispatchers.IO) { RuntimeManager.tailLog(200) }
             // 内容未变化时不更新 state，避免高频轮询导致整屏无谓重组
             if (next != log) log = next
             delay(400)
