@@ -204,10 +204,17 @@ fun SettingsScreen(state: RuntimeState, bottomInnerPadding: Dp, isActive: Boolea
         }
     }
 
+    val externalRuntime = remember(showUninstall) {
+        RuntimeManager.isExternallyManagedRuntime()
+    }
     ConfirmDialog(
         show = showUninstall,
         title = "卸载运行时",
-        message = "将删除运行时环境（usr），需要重新下载安装。会话与工作区数据保留。",
+        message = if (externalRuntime) {
+            "检测到外部/软链管理的运行时：本次仅删除 usr 目录并断开符号链接，不会删除外部部署目录、会话与工作区数据。"
+        } else {
+            "将删除运行时环境（usr），需要重新下载安装。会话与工作区数据保留。"
+        },
         confirmText = "卸载",
         onConfirm = {
             showUninstall = false

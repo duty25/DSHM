@@ -82,6 +82,12 @@ npm install --prefix "$PREFIX/lib" "@deepseek-ai/dsh@${DSH_VERSION}" \
   --omit=dev --ignore-scripts --no-audit --no-fund --registry="$NPM_REGISTRY"
 test -f "$PREFIX/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
 
+# DSH 0.2.x 使用 sharp 处理图片，Android arm64 走 wasm32 后端
+if [ -d "$PREFIX/lib/node_modules/sharp" ] || find "$PREFIX/lib/node_modules" -maxdepth 4 -type d -name "sharp" | grep -q .; then
+  echo "==> [3.2/6] 补充 Android wasm32 图像处理后端 (@img/sharp-wasm32 + @emnapi/runtime)"
+  npm install --prefix "$PREFIX/lib" "@img/sharp-wasm32@0.35.5" "@emnapi/runtime@1.11.3"     --omit=dev --ignore-scripts --no-audit --no-fund --force --registry="$NPM_REGISTRY"     || echo "    [warn] sharp-wasm32 安装失败，图片处理能力可能受限"
+fi
+
 echo "==> [3.5/6] 安装 pnpm（dsh-mobile WebUI 移动端插件装配依赖）"
 npm install -g pnpm --prefix "$PREFIX" --no-audit --no-fund --registry="$NPM_REGISTRY" 2>/dev/null \
   || echo "    [warn] pnpm 安装失败，dsh-mobile 装配将不可用"

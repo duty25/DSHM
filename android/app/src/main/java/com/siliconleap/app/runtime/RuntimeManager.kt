@@ -343,6 +343,18 @@ object RuntimeManager {
 
     fun isRuntimeInstalled(): Boolean = TermuxEnv.dshEntry(appContext).exists()
 
+    /** 当前运行时是否为外部/软链管理（例如手动维护的 0.2.x 部署目录）。 */
+    fun isExternallyManagedRuntime(): Boolean =
+        StartupMaintenance.isSymlinkRuntime(TermuxEnv.prefix(appContext).toPath())
+
+    /** 若 usr/lib/node_modules 为软链，返回目标路径；否则 null。 */
+    fun runtimeLinkTarget(): String? =
+        StartupMaintenance.readRuntimeLinkTarget(TermuxEnv.prefix(appContext).toPath())
+
+    /** 软链安全递归删除：绝不跟随符号链接进入外部目录。 */
+    private fun deleteTreeSafe(target: File): Boolean =
+        StartupMaintenance.deleteTreeNoFollow(target.toPath())
+
     /**
      * 一次性导入 Linux 期间产生的 v4 会话（导出在共享存储）。
      * 只补充目标缺失的 v4；同会话若存在旧 v3，先移入 .v3-superseded 备份，
@@ -395,11 +407,19 @@ object RuntimeManager {
     private suspend fun installBundledSdk(): Boolean = withContext(Dispatchers.IO) {
         val ctx = appContext
         val prefix = TermuxEnv.prefix(ctx)
+        val installedVersion = readRuntimeVersion()
+        if (!StartupMaintenance.shouldAllowRuntimeReplace(prefix.toPath(), installedVersion, BuildConfig.RUNTIME_VERSION)) {
+            val target = runtimeLinkTarget()
+            appendLog(
+                "! 已拒绝内置运行时覆盖：当前为外部/软链或更高版本运行时（installed=${installedVersion ?: "unknown"}, link=${target ?: "none"}, bundled=${BuildConfig.RUNTIME_VERSION}）",
+            )
+            return@withContext false
+        }
         val tmp = File(TermuxEnv.filesDir(ctx), "bundled-runtime.tmp")
         try {
             stopServer()
             appendLog("> 解压内置原生 DSH ${BuildConfig.RUNTIME_VERSION} 运行时…")
-            tmp.deleteRecursively()
+            deleteTreeSafe(tmp)
             tmp.mkdirs()
             var done = 0L
             ZipInputStream(ctx.assets.open(BUNDLED_RUNTIME_ASSET).buffered()).use { input ->
@@ -422,14 +442,19 @@ object RuntimeManager {
             val staged = File(tmp, "lib/node_modules")
             if (!File(staged, "@deepseek-ai/dsh/lib/bin.js").exists()) {
                 appendLog("! 内置运行时缺少 dsh 入口")
-                tmp.deleteRecursively()
+                deleteTreeSafe(tmp)
                 return@withContext false
             }
             val libDir = File(prefix, "lib").apply { mkdirs() }
             val targetModules = File(libDir, "node_modules")
+            if (Files.isSymbolicLink(targetModules.toPath())) {
+                appendLog("! 检测到 lib/node_modules 为外部软链，已中止内置运行时覆盖")
+                deleteTreeSafe(tmp)
+                return@withContext false
+            }
             val backup = File(libDir, "node_modules.prev")
             if (targetModules.exists()) {
-                backup.deleteRecursively()
+                deleteTreeSafe(backup)
                 if (!targetModules.renameTo(backup)) appendLog("! 旧 node_modules 备份失败，继续覆盖安装")
             }
             appendLog("> 安装原生 SDK…")
@@ -438,7 +463,7 @@ object RuntimeManager {
                 ?.copyTo(File(libDir, "libdshm_flock.so"), overwrite = true)
             File(tmp, "lib/dshm-runtime-build.txt").takeIf { it.isFile }
                 ?.copyTo(File(libDir, "dshm-runtime-build.txt"), overwrite = true)
-            tmp.deleteRecursively()
+            deleteTreeSafe(tmp)
             AppSettings.setRuntimeInstalled(ctx, true)
             AppSettings.setRuntimeVersion(ctx, BuildConfig.RUNTIME_VERSION)
             _state.update { it.copy(installed = true, runtimeVersion = BuildConfig.RUNTIME_VERSION) }
@@ -446,7 +471,7 @@ object RuntimeManager {
             true
         } catch (e: Exception) {
             appendLog("! 内置运行时安装失败: ${e.javaClass.simpleName}: ${e.message}")
-            tmp.deleteRecursively()
+            deleteTreeSafe(tmp)
             false
         }
     }
@@ -456,6 +481,18 @@ object RuntimeManager {
         if (_state.value.phase == ServerPhase.DOWNLOADING ||
             _state.value.phase == ServerPhase.EXTRACTING
         ) {
+            return
+        }
+        if (isExternallyManagedRuntime()) {
+            val current = readRuntimeVersion() ?: "unknown"
+            val target = runtimeLinkTarget() ?: "unknown"
+            appendLog("! 检测到外部/软链管理的运行时（v$current -> $target），已拒绝覆盖安装")
+            _state.update {
+                it.copy(
+                    phase = if (it.phase == ServerPhase.RUNNING) ServerPhase.RUNNING else ServerPhase.ERROR,
+                    message = "检测到外部/软链管理的运行时（v$current），为防止覆盖损坏已拒绝自动替换",
+                )
+            }
             return
         }
         // 已安装时不重复下载（开局自动下载完成后，手动再点不应重下）
@@ -540,8 +577,9 @@ object RuntimeManager {
             }
             // A separately upgraded SDK is user data, not an outdated APK asset.
             // Never downgrade it to the older bundled version on the next boot.
+            val symlinkRuntime = isExternallyManagedRuntime()
             val replaceBundled = StartupMaintenance.shouldInstallBundled(
-                installed, readRuntimeVersion(), readRuntimeBuild(),
+                installed, symlinkRuntime, readRuntimeVersion(), readRuntimeBuild(),
                 BuildConfig.RUNTIME_VERSION, BuildConfig.RUNTIME_BUILD,
             )
             if (hasBundledRuntime() && replaceBundled) {
@@ -551,6 +589,17 @@ object RuntimeManager {
                     return@launch
                 }
             } else if (!installed) {
+                if (symlinkRuntime) {
+                    val target = runtimeLinkTarget() ?: "unknown"
+                    appendLog("! 检测到外部软链运行时但 dsh 入口缺失（link -> $target），已拒绝自动下载覆盖以保护外部目录")
+                    _state.update {
+                        it.copy(
+                            phase = ServerPhase.ERROR,
+                            message = "外部软链运行时入口缺失（指向 $target），已阻止自动覆盖，请先检查部署目录",
+                        )
+                    }
+                    return@launch
+                }
                 downloadAndInstall()
                 if (_state.value.phase == ServerPhase.ERROR) return@launch
             }
@@ -602,24 +651,45 @@ object RuntimeManager {
         if (_state.value.phase != ServerPhase.RUNNING) bootstrap()
     }
 
-    /** 删除运行时并重新下载安装（用于修复损坏/权限异常）。删除移 IO 线程，避免大目录遍历卡 UI。 */
+    /** 删除运行时并重新下载安装（用于修复损坏/权限异常）。外部/软链运行时拒绝自动覆盖；删除不跟随软链。 */
     fun rebuildRuntime() {
+        if (isExternallyManagedRuntime()) {
+            val current = readRuntimeVersion() ?: "unknown"
+            val target = runtimeLinkTarget() ?: "unknown"
+            appendLog("! 当前运行时为外部软链管理（v$current -> $target），已拒绝重装覆盖以保护外部部署目录")
+            _state.update {
+                it.copy(
+                    phase = if (it.phase == ServerPhase.RUNNING) ServerPhase.RUNNING else ServerPhase.ERROR,
+                    message = "检测到外部/软链管理的运行时（v$current），已阻止重装覆盖",
+                )
+            }
+            return
+        }
         stopServer()
         scope.launch {
             stopJob?.join()
-            withContext(Dispatchers.IO) { TermuxEnv.prefix(appContext).deleteRecursively() }
+            withContext(Dispatchers.IO) { deleteTreeSafe(TermuxEnv.prefix(appContext)) }
             clearRuntimeCache()
             _state.update { it.copy(phase = ServerPhase.NOT_READY, installed = false, runtimeVersion = null) }
             bootstrap()
         }
     }
 
-    /** 卸载运行时（保留 dsh-home/workspace）。删除移 IO 线程，避免大目录遍历卡 UI。 */
+    /** 卸载运行时（保留 dsh-home/workspace 与外部软链目标目录）。删除严格不跟随符号链接。 */
     fun uninstallRuntime() {
         stopServer()
         scope.launch {
             stopJob?.join()
-            withContext(Dispatchers.IO) { TermuxEnv.prefix(appContext).deleteRecursively() }
+            withContext(Dispatchers.IO) {
+                val prefix = TermuxEnv.prefix(appContext)
+                val modules = File(prefix, "lib/node_modules").toPath()
+                if (Files.isSymbolicLink(modules)) {
+                    val target = runCatching { Files.readSymbolicLink(modules).toString() }.getOrNull()
+                    appendLog("> 卸载运行时：先断开外部运行时软链（-> ${target ?: "unknown"}），保留外部部署目录")
+                    runCatching { Files.deleteIfExists(modules) }
+                }
+                deleteTreeSafe(prefix)
+            }
             clearRuntimeCache()
             _state.update {
                 it.copy(phase = ServerPhase.NOT_READY, installed = false, runtimeVersion = null)
@@ -723,7 +793,7 @@ object RuntimeManager {
         stopServer()
         scope.launch {
             stopJob?.join()
-            withContext(Dispatchers.IO) { TermuxEnv.dshHome(appContext).deleteRecursively() }
+            withContext(Dispatchers.IO) { deleteTreeSafe(TermuxEnv.dshHome(appContext)) }
             _state.update { it.copy(phase = ServerPhase.NOT_READY) }
         }
     }
@@ -791,6 +861,19 @@ object RuntimeManager {
     }
 
     private suspend fun downloadAndInstall() {
+        val prefixPath = TermuxEnv.prefix(appContext).toPath()
+        val existingVersion = readRuntimeVersion()
+        if (StartupMaintenance.isSymlinkRuntime(prefixPath)) {
+            val target = runtimeLinkTarget() ?: "unknown"
+            appendLog("! 已拒绝在线下载覆盖：检测到外部/软链管理的运行时（v${existingVersion ?: "unknown"} -> $target）")
+            _state.update {
+                it.copy(
+                    phase = ServerPhase.ERROR,
+                    message = "检测到外部/软链管理的运行时（v${existingVersion ?: "unknown"}），为防止损坏外部部署目录已拒绝覆盖",
+                )
+            }
+            return
+        }
         clearLog()
         // 先置 DOWNLOADING：测速阶段也显示进度，避免 10s "卡住"观感与并发重入
         _state.update {
@@ -814,6 +897,16 @@ object RuntimeManager {
             appendLog("! 获取运行时信息失败，请检查网络或镜像源")
             _state.update {
                 it.copy(phase = ServerPhase.ERROR, message = "获取运行时信息失败，请检查网络或镜像源")
+            }
+            return
+        }
+        if (!StartupMaintenance.shouldAllowRuntimeReplace(prefixPath, existingVersion, meta.version)) {
+            appendLog("! 已拒绝覆盖安装：当前运行时 v${existingVersion ?: "unknown"} 高于下载通道 v${meta.version} 或由外部软链管理")
+            _state.update {
+                it.copy(
+                    phase = ServerPhase.ERROR,
+                    message = "已拒绝降级覆盖：当前运行时 v${existingVersion ?: "unknown"} 高于通道版本 v${meta.version}",
+                )
             }
             return
         }
@@ -1168,10 +1261,16 @@ object RuntimeManager {
     }.getOrDefault(-1L)
 
     private fun extractZip(zip: File, dest: File): Boolean {
+        // 防御性守卫：绝不允许覆盖或沿软链清空外部/软链管理的运行时目录
+        if (StartupMaintenance.isSymlinkRuntime(dest.toPath())) {
+            val target = StartupMaintenance.readRuntimeLinkTarget(dest.toPath()) ?: "unknown"
+            appendLog("! extractZip 拒绝覆盖外部软链运行时（${dest.absolutePath}/lib/node_modules -> $target）")
+            return false
+        }
         // 调用方（downloadAndInstall）已先 stopServer 释放文件句柄
         return try {
             val tmp = File(dest.parentFile, "usr.tmp")
-            tmp.deleteRecursively()
+            deleteTreeSafe(tmp)
             tmp.mkdirs()
             val input = ZipInputStream(zip.inputStream())
             var entry = input.nextEntry
@@ -1198,17 +1297,17 @@ object RuntimeManager {
             val nested = File(tmp, "usr")
             if (nested.isDirectory) {
                 copyRecursively(nested, tmp)
-                nested.deleteRecursively()
+                deleteTreeSafe(nested)
             }
             makeExecutable(File(tmp, "bin"))
             makeExecutable(File(tmp, "libexec"))
-            // 删除旧 dest：删除失败（残留文件）不阻断，交给下面 overwrite 覆盖
-            runCatching { dest.deleteRecursively() }
+            // 安全删除旧 dest（绝不跟随符号链接）：若存在任何软链仅拆链不入外部目录
+            runCatching { deleteTreeSafe(dest) }
             if (!tmp.renameTo(dest)) {
                 // Android rename 跨分区/被占用时返回 false：用 overwrite 复制兜底
                 appendLog("> 目录重命名失败，改用逐文件复制安装…")
                 copyRecursively(tmp, dest)
-                tmp.deleteRecursively()
+                deleteTreeSafe(tmp)
             }
             if (!TermuxEnv.dshEntry(appContext).exists()) {
                 appendLog("! 解压完成但 dsh 入口缺失（dest=${dest.absolutePath}）")
@@ -1239,9 +1338,12 @@ object RuntimeManager {
         dir.listFiles()?.forEach { it.setExecutable(true, false) }
     }
 
-    /** 容错递归复制：单文件失败（如仍被占用）跳过并继续，不中断整体安装。 */
+    /** 容错递归复制：单文件失败（如仍被占用）跳过并继续；遇到目标符号链接先拆链，绝不写入软链目标目录。 */
     private fun copyRecursively(src: File, dst: File) {
-        if (src.isDirectory) {
+        if (Files.isSymbolicLink(dst.toPath())) {
+            runCatching { Files.deleteIfExists(dst.toPath()) }
+        }
+        if (src.isDirectory && !Files.isSymbolicLink(src.toPath())) {
             dst.mkdirs()
             src.listFiles()?.forEach { copyRecursively(it, File(dst, it.name)) }
         } else {
@@ -1328,7 +1430,7 @@ object RuntimeManager {
 
         // 每次启动服务清空日志，终端日志框只展示本次过程（不做历史累积）。
         clearLog()
-        appendLog("[DSHM] 稳定性与流畅度优化（v2.1.49：UI/WebView 流畅度、软链安全目录统计、零分配日志计数、SemVer 升级识别）")
+        appendLog("[DSHM] 软链安全运行时保护与流畅度优化（v2.1.50：不跟软链删除、拒绝覆盖外部/高版本运行时、UI/WebView 流畅度）")
         CrashRecorder.lastExitSummary?.let { appendLog(it) }
 
         // credentials-local 要求凭证文件仅属主可读（mode 600），否则拒绝读取
@@ -1663,11 +1765,15 @@ object RuntimeManager {
      * 纯应用升级（期望版本未变）时保留现有运行时，不触发检查更新。
      */
     fun checkRuntimeUpdate() {
-        val installed = readRuntimeVersion() ?: return
+        val symlinkRuntime = isExternallyManagedRuntime()
+        val installed = readRuntimeVersion()
         val expected = BuildConfig.RUNTIME_VERSION
-        if (expected.isBlank()) return
-        // 仅当应用内置期望版本严格高于已安装版本时才提示更新，避免升级到新版 DSH 后误报降级提示
-        _runtimeUpdateAvailable.value = isNewerSemVer(expected, installed)
+        if (symlinkRuntime || installed == null || expected.isBlank()) {
+            _runtimeUpdateAvailable.value = false
+            return
+        }
+        // 外部软链运行时永不提示更新；内置运行时仅当期望版本严格高于已安装版本时才提示更新
+        _runtimeUpdateAvailable.value = StartupMaintenance.shouldShowRuntimeUpdate(symlinkRuntime, installed, expected)
     }
 
     private fun isNewerSemVer(candidate: String, current: String): Boolean {

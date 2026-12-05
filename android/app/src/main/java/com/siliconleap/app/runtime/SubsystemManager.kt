@@ -130,7 +130,7 @@ object SubsystemManager {
             appendLog("> 切换子系统发行版（${AppSettings.subsystemFlavor(context)} → $flavor），先卸载…")
             AppSettings.setSubsystemFlavor(context, flavor)
             scope.launch {
-                runCatching { subsystemDir(context).deleteRecursively() }
+                runCatching { StartupMaintenance.deleteTreeNoFollow(subsystemDir(context).toPath()) }
                 downloadAndInstall()
             }
         } else {
@@ -160,7 +160,7 @@ object SubsystemManager {
         val p = _state.value.phase
         if (p == SubsystemPhase.DOWNLOADING || p == SubsystemPhase.EXTRACTING) return
         scope.launch {
-            runCatching { subsystemDir(appContext).deleteRecursively() }
+            runCatching { StartupMaintenance.deleteTreeNoFollow(subsystemDir(appContext).toPath()) }
             _state.update {
                 it.copy(
                     phase = SubsystemPhase.NOT_INSTALLED,
@@ -377,7 +377,7 @@ object SubsystemManager {
 
     private fun extractTarGz(file: File, dest: File): Boolean = runCatching {
         val tmp = File(dest.parentFile, "subsys.tmp")
-        tmp.deleteRecursively()
+        StartupMaintenance.deleteTreeNoFollow(tmp.toPath())
         tmp.mkdirs()
         GZIPInputStream(file.inputStream()).use { input ->
             val header = ByteArray(512)
@@ -437,10 +437,10 @@ object SubsystemManager {
         for (d in listOf("bin", "sbin", "usr/bin", "usr/sbin", "usr/local/bin")) {
             makeExecutable(File(tmp, d))
         }
-        if (dest.exists()) dest.deleteRecursively()
+        StartupMaintenance.deleteTreeNoFollow(dest.toPath())
         if (!tmp.renameTo(dest)) {
             copyRecursively(tmp, dest)
-            tmp.deleteRecursively()
+            StartupMaintenance.deleteTreeNoFollow(tmp.toPath())
         }
         true
     }.getOrDefault(false)

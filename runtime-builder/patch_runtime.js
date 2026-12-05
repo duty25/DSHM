@@ -79,6 +79,20 @@ patchFile(
   'tool-fs-search DSH_RG_PATH',
 );
 
+// Patch 2b: DSH >= 0.2.2 将 resolveRgPath 抽离至 @deepseek-ai/dsh-util-ripgrep；
+// Android 下 @vscode/ripgrep 缺少 android-arm64 平台包，允许通过 DSH_RG_PATH 指向 librg.so。
+patchFile(
+  'lib/node_modules/@deepseek-ai/dsh-util-ripgrep/lib/index.js',
+  (src) => {
+    if (src.includes('process.env.DSH_RG_PATH')) return src;
+    return src.replace(
+      /const dependency = \(await import\("@vscode\/ripgrep"\)\)\.rgPath;/,
+      'if (process.env.DSH_RG_PATH) return process.env.DSH_RG_PATH;\n\t\tconst dependency = (await import("@vscode/ripgrep")).rgPath;',
+    );
+  },
+  'dsh-util-ripgrep DSH_RG_PATH (0.2.2+)',
+);
+
 // Patch 4: apiproxy 的 native-path-opener 在 Android 上无实现（只支持
 // darwin/win32/linux），点击"打开配置文件"会报晦涩的
 // "native path opener is unsupported on android"。改为中文友好提示并附带

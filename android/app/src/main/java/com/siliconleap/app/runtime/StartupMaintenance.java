@@ -2,13 +2,20 @@ package com.siliconleap.app.runtime;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
-/** Android-compatible process supervisor, tested on real child processes without Android mocks. */
+/** Android-compatible process supervisor & symlink-safe runtime guard, tested on real processes/symlinks without Android mocks. */
 public final class StartupMaintenance {
     private StartupMaintenance() {}
     public static final class Result {
@@ -21,12 +28,173 @@ public final class StartupMaintenance {
         }
         public boolean canStart() { return exitCode != null && exitCode == 0 && !timedOut && !cancelled && error == null; }
     }
+
+    /**
+     * Symlink-safe recursive deletion: never follows symbolic links into external directories.
+     * Any symbolic link (even pointing to a directory) is unlinked directly without touching its target.
+     */
+    public static boolean deleteTreeNoFollow(Path root) {
+        if (root == null) return true;
+        if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return true;
+        if (Files.isSymbolicLink(root) || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.deleteIfExists(root);
+            } catch (IOException ignored) {
+                return false;
+            }
+            return !Files.exists(root, LinkOption.NOFOLLOW_LINKS);
+        }
+        final AtomicBoolean allOk = new AtomicBoolean(true);
+        try {
+            Files.walkFileTree(root, EnumSet.noneOf(FileVisitOption.class), Integer.MAX_VALUE, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    // Defense-in-depth: never descend into a symlinked directory.
+                    if (Files.isSymbolicLink(dir)) {
+                        try { Files.deleteIfExists(dir); } catch (IOException e) { allOk.set(false); }
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    try { Files.deleteIfExists(file); } catch (IOException e) { allOk.set(false); }
+                    return FileVisitResult.CONTINUE;
+                }
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    try { Files.deleteIfExists(file); } catch (IOException e) { allOk.set(false); }
+                    return FileVisitResult.CONTINUE;
+                }
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
+                    try { Files.deleteIfExists(dir); } catch (IOException e) { allOk.set(false); }
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            allOk.set(false);
+        }
+        return allOk.get() && !Files.exists(root, LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /** True when prefix/lib/node_modules is a symbolic link (externally / manually managed runtime). */
+    public static boolean isSymlinkRuntime(Path prefix) {
+        if (prefix == null) return false;
+        return Files.isSymbolicLink(prefix.resolve("lib").resolve("node_modules"));
+    }
+
+    /** Returns the symlink target of prefix/lib/node_modules if it is a symbolic link, else null. */
+    public static String readRuntimeLinkTarget(Path prefix) {
+        if (prefix == null) return null;
+        Path modules = prefix.resolve("lib").resolve("node_modules");
+        if (!Files.isSymbolicLink(modules)) return null;
+        try {
+            return Files.readSymbolicLink(modules).toString();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /**
+     * SemVer comparison: returns > 0 if a > b, < 0 if a < b, 0 if equal.
+     * Supports optional leading 'v', '+build' metadata, and dot-separated prerelease identifiers (e.g. 0.2.2-rc.5).
+     */
+    public static int compareSemVer(String a, String b) {
+        if (Objects.equals(a, b)) return 0;
+        if (a == null || a.isBlank()) return (b == null || b.isBlank()) ? 0 : -1;
+        if (b == null || b.isBlank()) return 1;
+        String ca = a.trim();
+        if (ca.startsWith("v") || ca.startsWith("V")) ca = ca.substring(1);
+        int plusA = ca.indexOf('+');
+        if (plusA >= 0) ca = ca.substring(0, plusA);
+        String cb = b.trim();
+        if (cb.startsWith("v") || cb.startsWith("V")) cb = cb.substring(1);
+        int plusB = cb.indexOf('+');
+        if (plusB >= 0) cb = cb.substring(0, plusB);
+
+        int dashA = ca.indexOf('-');
+        String coreA = dashA >= 0 ? ca.substring(0, dashA) : ca;
+        String preA = dashA >= 0 ? ca.substring(dashA + 1) : "";
+        int dashB = cb.indexOf('-');
+        String coreB = dashB >= 0 ? cb.substring(0, dashB) : cb;
+        String preB = dashB >= 0 ? cb.substring(dashB + 1) : "";
+
+        String[] aNums = coreA.split("\\.");
+        String[] bNums = coreB.split("\\.");
+        int len = Math.max(aNums.length, bNums.length);
+        for (int i = 0; i < len; i++) {
+            int na = parseIntOrZero(i < aNums.length ? aNums[i] : "0");
+            int nb = parseIntOrZero(i < bNums.length ? bNums[i] : "0");
+            if (na != nb) return Integer.compare(na, nb);
+        }
+        if (preA.equals(preB)) return 0;
+        if (preA.isEmpty()) return 1;
+        if (preB.isEmpty()) return -1;
+        String[] pa = preA.split("\\.");
+        String[] pb = preB.split("\\.");
+        int pLen = Math.max(pa.length, pb.length);
+        for (int i = 0; i < pLen; i++) {
+            if (i >= pa.length) return -1;
+            if (i >= pb.length) return 1;
+            Integer ia = tryParseInt(pa[i]);
+            Integer ib = tryParseInt(pb[i]);
+            int cmp = (ia != null && ib != null) ? Integer.compare(ia, ib) : pa[i].compareTo(pb[i]);
+            if (cmp != 0) return cmp;
+        }
+        return 0;
+    }
+
+    public static boolean isNewerSemVer(String candidate, String current) {
+        if (candidate == null || candidate.isBlank() || current == null || current.isBlank()) return false;
+        return compareSemVer(candidate, current) > 0;
+    }
+
+    private static int parseIntOrZero(String s) {
+        Integer v = tryParseInt(s);
+        return v != null ? v : 0;
+    }
+
+    private static Integer tryParseInt(String s) {
+        if (s == null || s.isEmpty()) return null;
+        try { return Integer.valueOf(s); } catch (NumberFormatException e) { return null; }
+    }
+
+    /**
+     * Gate before any runtime download/extraction/replacement.
+     * Refuses to overwrite when:
+     * 1. prefix/lib/node_modules is a symbolic link (externally managed runtime such as 0.2.x deployment), or
+     * 2. installedVersion is strictly newer than incomingVersion (prevents silent downgrade), or
+     * 3. installedVersion is major >= 0.2.x while incomingVersion is 0.1.x.
+     */
+    public static boolean shouldAllowRuntimeReplace(Path prefix, String installedVersion, String incomingVersion) {
+        if (isSymlinkRuntime(prefix)) return false;
+        if (installedVersion != null && !installedVersion.isBlank()
+                && incomingVersion != null && !incomingVersion.isBlank()
+                && isNewerSemVer(installedVersion, incomingVersion)) {
+            return false;
+        }
+        return true;
+    }
+
+    /** Whether the home screen should show the "update runtime" prompt. Never prompt for symlinked or newer runtimes. */
+    public static boolean shouldShowRuntimeUpdate(boolean symlinkRuntime, String installedVersion, String expectedVersion) {
+        if (symlinkRuntime) return false;
+        return isNewerSemVer(expectedVersion, installedVersion);
+    }
+
     public static boolean shouldInstallBundled(boolean installed, String version, String build, String expectedVersion, String expectedBuild) {
+        return shouldInstallBundled(installed, false, version, build, expectedVersion, expectedBuild);
+    }
+
+    public static boolean shouldInstallBundled(boolean installed, boolean symlinkRuntime, String version, String build, String expectedVersion, String expectedBuild) {
+        if (symlinkRuntime) return false;
         if (!installed) return true;
         // Unknown or different installed versions require an explicit decision, never an automatic overwrite.
         if (!Objects.equals(version, expectedVersion)) return false;
         return !Objects.equals(build, expectedBuild);
     }
+
     private static final class Identity {
         final long pid, parent; final String birth;
         Identity(long pid,long parent,String birth) { this.pid=pid; this.parent=parent; this.birth=birth; }
